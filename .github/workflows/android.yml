@@ -134,12 +134,12 @@ jobs:
           test -f gradle/wrapper/gradle-wrapper.properties
           test -f gradle/wrapper/gradle-wrapper.jar
           chmod +x gradlew
-          grep -q "gradle-9.9.4" gradle/wrapper/gradle-wrapper.properties
+          grep -qE "gradle-9\." gradle/wrapper/gradle-wrapper.properties
 
-      - name: Set up Gradle cache (9.9.4)
+      - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "9.9.4"
+          gradle-version: wrapper
           cache-read-only: ${{ github.event_name == 'pull_request' }}
 
       - name: Restore native source cache (llama.cpp & whisper.cpp)

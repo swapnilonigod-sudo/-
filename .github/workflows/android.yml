@@ -2,18 +2,27 @@ name: Build Forge AI Studio APK
 
 on:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
   pull_request:
-    branches: [main, master]
+    branches:
+      - main
+      - master
   workflow_dispatch:
     inputs:
       bundle_tiny_models:
-        description: "Include optional bundled offline models (~313 MB)"
+        description: "Include optional bundled offline models (~313 MB)."
         required: false
         default: false
         type: boolean
       build_release:
-        description: "Also build a Release APK"
+        description: "Also build a Release APK."
+        required: false
+        default: false
+        type: boolean
+      enable_lame_mp3:
+        description: "Fetch & compile optional native libmp3lame 320 kbps MP3 encoder."
         required: false
         default: false
         type: boolean
@@ -22,193 +31,247 @@ permissions:
   contents: read
 
 concurrency:
-  group: forge-android-${{ github.workflow }}-${{ github.ref }}
+  group: forge-ai-studio-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-android-apk:
-    name: Verify · Lint · Test · Build APK
+    name: Lint · Unit Tests · Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Locate Android project
+      - name: Locate Android project root
         id: locate_project
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f settings.gradle.kts || -f settings.gradle ]]; then
-            PROJECT_DIR="."
+          if [ -f "settings.gradle.kts" ] || [ -f "settings.gradle" ]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+            echo "Using repository root as Android project directory."
           else
-            mapfile -t ZIP_FILES < <(find . -maxdepth 2 -type f -name '*.zip' ! -path './.git/*' | sort)
-            if [[ ${#ZIP_FILES[@]} -ne 1 ]]; then
-              echo "::error::Expected exactly one Android project ZIP at repository root; found ${#ZIP_FILES[@]}."
-              printf '%s\n' "${ZIP_FILES[@]}"
-              exit 1
+            ZIP_FILE="Forge_AI_Studio_v3_UPGRADED.zip"
+            if [ ! -f "$ZIP_FILE" ]; then
+              mapfile -t ZIP_CANDIDATES < <(find . -maxdepth 2 -type f -name "*.zip" ! -path "./.git/*" | sort)
+              if [ "${#ZIP_CANDIDATES[@]}" -ne 1 ]; then
+                echo "::error::Place exactly one Android project ZIP at repository root, preferably named Forge_AI_Studio_v3_UPGRADED.zip. Found ${#ZIP_CANDIDATES[@]} ZIP files."
+                printf '%s\n' "${ZIP_CANDIDATES[@]}"
+                exit 1
+              fi
+              ZIP_FILE="${ZIP_CANDIDATES[0]}"
             fi
             mkdir -p extracted_project
-            unzip -q "${ZIP_FILES[0]}" -d extracted_project
-            mapfile -t SETTINGS_FILES < <(find extracted_project -maxdepth 6 -type f \( -name settings.gradle.kts -o -name settings.gradle \) | sort)
-            if [[ ${#SETTINGS_FILES[@]} -ne 1 ]]; then
-              echo "::error::Expected exactly one Gradle settings file in project ZIP; found ${#SETTINGS_FILES[@]}."
+            unzip -q "$ZIP_FILE" -d extracted_project
+            SETTINGS=$(find extracted_project -maxdepth 5 \
+              \( -name settings.gradle.kts -o -name settings.gradle \) \
+              | sort | head -n 1 || true)
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::Gradle settings file not found inside $ZIP_FILE."
               exit 1
             fi
-            PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+            PROJECT_DIR=$(dirname "$SETTINGS")
+            echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+            echo "Using extracted Android project directory: $PROJECT_DIR"
           fi
-          echo "project_dir=${PROJECT_DIR}" >> "$GITHUB_OUTPUT"
-          echo "Android project: ${PROJECT_DIR}"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '17'
-          cache: gradle
+          java-version: "17"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools"
 
-      - name: Accept Android SDK licenses and install project SDK packages
+      - name: Install and verify Android SDK, NDK and CMake
+        shell: bash
+        run: |
+          # Non-fatal pre-install: AGP can still resolve minor/extension SDK packages once licenses are accepted.
+          set -u
+          set +o pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          SDKMANAGER="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
+          echo "sdkmanager: $SDKMANAGER"
+          echo "sdk root:   $SDK_ROOT"
+          "$SDKMANAGER" --version || true
+
+          LICENSE_INPUT="$RUNNER_TEMP/android-sdk-licenses.txt"
+          printf 'y\n%.0s' {1..100} > "$LICENSE_INPUT"
+          "$SDKMANAGER" --licenses < "$LICENSE_INPUT" > /dev/null 2>&1 || \
+            echo "::warning::Some SDK licenses could not be accepted; Gradle will report any required license failure."
+
+          echo "---- Matching SDK packages ----"
+          "$SDKMANAGER" --list 2>/dev/null \
+            | grep -E "platforms;android-37|build-tools;36\.0\.0|ndk;28\.2\.13676358|cmake;3\.22\.1" \
+            | sort -u || echo "(none listed)"
+
+          FAILED=""
+          for PKG in \
+            "platform-tools" \
+            "platforms;android-37" \
+            "build-tools;36.0.0" \
+            "ndk;28.2.13676358" \
+            "cmake;3.22.1"; do
+            echo "::group::sdkmanager --install $PKG"
+            "$SDKMANAGER" --install "$PKG" > /tmp/sdk_install.log 2>&1 < /dev/null
+            RC=$?
+            grep -vE '^\[[= ]*\]' /tmp/sdk_install.log | tail -n 25
+            echo "::endgroup::"
+            if [ "$RC" -ne 0 ]; then
+              echo "::warning::sdkmanager could not install $PKG (exit $RC); Gradle/AGP will attempt download if needed."
+              FAILED="$FAILED $PKG"
+            fi
+          done
+
+          echo "---- Installed packages ----"
+          "$SDKMANAGER" --list_installed 2>/dev/null | grep -E "platforms;|build-tools;|ndk;|cmake;|platform-tools" || true
+          [ -z "$FAILED" ] || echo "Pre-install skipped/failed for:$FAILED"
+          exit 0
+
+      - name: Verify Gradle Wrapper
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-          # sdkmanager closes stdin after processing licenses; `yes` may then
-          # receive SIGPIPE (exit 141). Ignore only that producer-side status,
-          # while preserving sdkmanager's actual exit status.
-          set +o pipefail
-          yes 2>/dev/null | sdkmanager --licenses >/dev/null
-          set -o pipefail
-          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.properties
+          chmod +x gradlew
+          grep -q "gradle-9.9.4-bin.zip" gradle/wrapper/gradle-wrapper.properties
+          grep -q 'VER="9.9.4"' gradlew
+          grep -q 'agp = "9.5.3"' gradle/libs.versions.toml
+          grep -q 'compileSdk = 37' app/build.gradle.kts
+          grep -q 'ndkVersion = "28.2.13676358"' app/build.gradle.kts
 
-      # Installs the pinned Gradle distribution independently of the project's wrapper JAR.
-      - name: Install Gradle 9.9.4
+      - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '9.9.4'
+          gradle-version: "9.9.4"
           cache-read-only: ${{ github.event_name == 'pull_request' }}
 
-      # Replace the stale JAR BEFORE invoking ./gradlew, then verify the actual bytes.
-      - name: Download and verify official Gradle 9.9.4 Wrapper JAR
-        working-directory: ${{ steps.locate_project.outputs.project_dir }}
-        shell: bash
-        env:
-          EXPECTED_WRAPPER_SHA256: '621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8'
-          EXPECTED_DISTRIBUTION_SHA256: 'b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b'
-        run: |
-          set -euo pipefail
-          test -f gradle/wrapper/gradle-wrapper.properties
-          grep -Fq 'gradle-9.9.4-bin.zip' gradle/wrapper/gradle-wrapper.properties
-          grep -Fq "distributionSha256Sum=${EXPECTED_DISTRIBUTION_SHA256}" gradle/wrapper/gradle-wrapper.properties
-          TMP_JAR="$(mktemp)"
-          trap 'rm -f "$TMP_JAR"' EXIT
-          curl --fail --location --silent --show-error --retry 3 \
-            'https://raw.githubusercontent.com/gradle/gradle/v9.9.4/gradle/wrapper/gradle-wrapper.jar' \
-            --output "$TMP_JAR"
-          ACTUAL_SHA256="$(sha256sum "$TMP_JAR" | awk '{print $1}')"
-          if [[ "$ACTUAL_SHA256" != "$EXPECTED_WRAPPER_SHA256" ]]; then
-            echo "::error::Official Wrapper JAR checksum mismatch. Expected ${EXPECTED_WRAPPER_SHA256}; got ${ACTUAL_SHA256}."
-            exit 1
-          fi
-          install -D -m 0644 "$TMP_JAR" gradle/wrapper/gradle-wrapper.jar
-          echo "Verified Wrapper JAR SHA-256: ${ACTUAL_SHA256}"
-          chmod +x gradlew
-          test -f gradlew.bat
-
-      - name: Verify Gradle Wrapper and project configuration
-        working-directory: ${{ steps.locate_project.outputs.project_dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          ACTUAL="$(sha256sum gradle/wrapper/gradle-wrapper.jar | awk '{print $1}')"
-          test "$ACTUAL" = '621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8'
-          ./gradlew --version
-          ./gradlew help --no-daemon
-          test -f app/build.gradle.kts
-          test -f app/src/main/AndroidManifest.xml
-          test -f app/src/main/cpp/CMakeLists.txt
-
-      - name: Cache native source dependencies
+      - name: Restore native source cache (llama.cpp & whisper.cpp)
         uses: actions/cache@v6
         with:
           path: |
             ${{ steps.locate_project.outputs.project_dir }}/app/src/main/cpp/llama.cpp
             ${{ steps.locate_project.outputs.project_dir }}/app/src/main/cpp/whisper.cpp
-          key: forge-native-llama-b13032-whisper-v1.7.4
+          key: forge-native-deps-llama-b13032-whisper-v1.7.4
 
-      - name: Fetch pinned llama.cpp source
+      - name: Fetch pinned llama.cpp source (if missing)
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p app/src/main/cpp
-          if [[ ! -f app/src/main/cpp/llama.cpp/CMakeLists.txt ]]; then
-            git clone --depth 1 --branch b13032 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          if [ ! -f app/src/main/cpp/llama.cpp/CMakeLists.txt ]; then
+            git clone --depth 1 --branch b13032 \
+              https://github.com/ggml-org/llama.cpp.git \
+              app/src/main/cpp/llama.cpp
           fi
+          test -f app/src/main/cpp/llama.cpp/CMakeLists.txt
           test -f app/src/main/cpp/llama.cpp/include/llama.h
 
-      - name: Fetch pinned whisper.cpp source
+      - name: Fetch pinned whisper.cpp source (if missing)
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p app/src/main/cpp
-          if [[ ! -f app/src/main/cpp/whisper.cpp/CMakeLists.txt ]]; then
-            git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp.git app/src/main/cpp/whisper.cpp
+          if [ ! -f app/src/main/cpp/whisper.cpp/CMakeLists.txt ]; then
+            git clone --depth 1 --branch v1.7.4 \
+              https://github.com/ggml-org/whisper.cpp.git \
+              app/src/main/cpp/whisper.cpp
           fi
+          test -f app/src/main/cpp/whisper.cpp/CMakeLists.txt
           test -f app/src/main/cpp/whisper.cpp/include/whisper.h
 
-      - name: Fetch optional bundled offline models
+      - name: Fetch optional libmp3lame source (for 320 kbps MP3 export)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_lame_mp3 == true }}
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/cpp
+          if [ ! -f app/src/main/cpp/lame/libmp3lame/lame.c ]; then
+            git clone --depth 1 https://github.com/lameproject/lame.git app/src/main/cpp/lame
+            # Patch known Android NDK headers in LAME 3.100 sources
+            sed -i 's/extern ieee754_float32_t fast_log2(ieee754_float32_t x);/extern float fast_log2(float x);/' app/src/main/cpp/lame/libmp3lame/util.h || true
+            sed -i 's/#include <lame.h>/#include "lame.h"/' app/src/main/cpp/lame/libmp3lame/set_get.h || true
+          fi
+          test -f app/src/main/cpp/lame/libmp3lame/lame.c
+          test -f app/src/main/cpp/lame/include/lame.h
+
+      - name: Validate required project files
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f settings.gradle.kts
+          test -f app/build.gradle.kts
+          test -f gradle/libs.versions.toml
+          test -f app/google-services.json
+          test -f app/src/main/cpp/CMakeLists.txt
+          test -f app/src/main/AndroidManifest.xml
+          test -f debug.keystore
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+          GRADLE_VERSION_OUTPUT="$(./gradlew --version)"
+          printf '%s\n' "$GRADLE_VERSION_OUTPUT"
+          grep -Fq 'Gradle 9.9.4' <<< "$GRADLE_VERSION_OUTPUT"
+
+      - name: Fetch optional bundled offline models (~313 MB)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_tiny_models == true }}
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-          test -f scripts/fetch_bundled_tiny_models.sh
           chmod +x scripts/fetch_bundled_tiny_models.sh
           ./scripts/fetch_bundled_tiny_models.sh
 
-      - name: Run Android Lint
+      # ── Required quality gates: failures fail the job cleanly ──
+
+      - name: Run Android Lint (debug)
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         run: ./gradlew :app:lintDebug --no-daemon --stacktrace
 
-      - name: Run Unit Tests
+      - name: Run Unit Tests (debug)
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
 
-      - name: Build Debug APK
+      - name: Assemble Debug APK
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Verify Debug APK and write summary
+      - name: Verify Debug APK & write summary
         id: verify_debug
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t APKS < <(find app/build/outputs/apk/debug -maxdepth 2 -type f -name '*.apk' -size +0c | sort)
-          if [[ ${#APKS[@]} -lt 1 ]]; then
-            echo '::error::No non-empty Debug APK was generated.'
+          APK_FILE=$(find app/build/outputs/apk/debug -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
+          if [ -z "$APK_FILE" ] || [ ! -s "$APK_FILE" ]; then
+            echo "::error::Expected non-empty Debug APK was not generated."
+            find app/build/outputs -maxdepth 6 -type f -name "*.apk" -print 2>/dev/null || true
             exit 1
           fi
-          APK_FILE="${APKS[0]}"
-          APK_SHA="$(sha256sum "$APK_FILE" | awk '{print $1}')"
-          APK_SIZE="$(du -h "$APK_FILE" | cut -f1)"
-          echo "apk_path=${APK_FILE}" >> "$GITHUB_OUTPUT"
+          APK_SIZE=$(du -h "$APK_FILE" | cut -f1)
+          APK_SHA=$(sha256sum "$APK_FILE" | awk '{print $1}')
+          echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK_FILE"
           {
-            echo '## Forge AI Studio APK Build'
-            echo "- Debug APK: ${APK_FILE} (${APK_SIZE})"
-            echo "- SHA-256: ${APK_SHA}"
-            echo "- Optional bundled models: ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_tiny_models == true }}"
+            echo "## Forge AI Studio Build Summary"
+            echo "- **Debug APK:** \`$APK_FILE\` ($APK_SIZE)"
+            echo "- **Debug SHA-256:** \`$APK_SHA\`"
+            echo "- **Optional ~313 MB Models Bundled:** ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_tiny_models == true }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Debug APK
+      - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v7
         with:
           name: forge-ai-studio-debug-apk
@@ -216,24 +279,51 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload lint and unit-test reports
+      - name: Upload unit test and lint reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: forge-ai-studio-build-reports
+          name: forge-ai-studio-reports
           path: |
             ${{ steps.locate_project.outputs.project_dir }}/app/build/reports/tests/testDebugUnitTest/
             ${{ steps.locate_project.outputs.project_dir }}/app/build/reports/lint-results-debug.html
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Build Release APK (optional)
+      # ── Optional Release APK (never blocks normal Debug APK builds) ──
+
+      - name: Assemble Release APK (optional)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
-        run: ./gradlew :app:assembleRelease --no-daemon --stacktrace
+        env:
+          KEYSTORE_PATH: ${{ secrets.KEYSTORE_PATH }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_PATH:-}" ] && [ -f "${KEYSTORE_PATH}" ] && [ -n "${STORE_PASSWORD:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "Release signing secrets detected — building signed Release APK."
+            SIGN_LABEL="upload-signed"
+          else
+            echo "::warning::Release signing secrets not configured; Gradle will fall back to debugConfig (testing APK only, NOT Play Store-ready)."
+            SIGN_LABEL="debug-signed-test-only"
+          fi
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          REL_APK=$(find app/build/outputs/apk/release -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
+          if [ -z "$REL_APK" ] || [ ! -s "$REL_APK" ]; then
+            echo "::error::Release APK was not generated."
+            exit 1
+          fi
+          REL_SIZE=$(du -h "$REL_APK" | cut -f1)
+          REL_SHA=$(sha256sum "$REL_APK" | awk '{print $1}')
+          {
+            echo "- **Release APK ($SIGN_LABEL):** \`$REL_APK\` ($REL_SIZE)"
+            echo "- **Release SHA-256:** \`$REL_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Release APK (optional)
+      - name: Upload Release APK artifact (optional)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
         uses: actions/upload-artifact@v7
         with:

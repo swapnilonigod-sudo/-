@@ -76,7 +76,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null
+          # sdkmanager closes stdin after processing licenses; `yes` may then
+          # receive SIGPIPE (exit 141). Ignore only that producer-side status,
+          # while preserving sdkmanager's actual exit status.
+          set +o pipefail
+          yes 2>/dev/null | sdkmanager --licenses >/dev/null
+          set -o pipefail
           sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
 
       # Installs the pinned Gradle distribution independently of the project's wrapper JAR.

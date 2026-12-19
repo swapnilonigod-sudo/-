@@ -88,50 +88,50 @@ jobs:
         with:
           packages: "platform-tools"
 
-      - name: Install and verify Android SDK, NDK and CMake
+      - name: Install Android SDK prerequisites (best effort)
         shell: bash
         run: |
-          # Non-fatal pre-install: AGP can still resolve minor/extension SDK packages once licenses are accepted.
-          set -u
-          set +o pipefail
+          set -uo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-          SDKMANAGER="$(command -v sdkmanager || echo "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::warning::sdkmanager not found; AGP will resolve required SDK packages."
+            exit 0
+          fi
           echo "sdkmanager: $SDKMANAGER"
-          echo "sdk root:   $SDK_ROOT"
-          "$SDKMANAGER" --version || true
+          echo "SDK root: $SDK_ROOT"
 
+          # Feed a finite license response. Do not let an optional license
+          # pre-acceptance failure mask the actual Gradle/AGP diagnostics.
           LICENSE_INPUT="$RUNNER_TEMP/android-sdk-licenses.txt"
           printf 'y\n%.0s' {1..100} > "$LICENSE_INPUT"
-          "$SDKMANAGER" --licenses < "$LICENSE_INPUT" > /dev/null 2>&1 || \
-            echo "::warning::Some SDK licenses could not be accepted; Gradle will report any required license failure."
+          if "$SDKMANAGER" --licenses < "$LICENSE_INPUT" >/dev/null 2>&1; then
+            echo "Android SDK licenses accepted (or already accepted)."
+          else
+            echo "::warning::Some SDK licenses were not accepted by the pre-install step."
+          fi
 
-          echo "---- Matching SDK packages ----"
-          "$SDKMANAGER" --list 2>/dev/null \
-            | grep -E "platforms;android-37|build-tools;36\.0\.0|ndk;28\.2\.13676358|cmake;3\.22\.1" \
-            | sort -u || echo "(none listed)"
-
-          FAILED=""
+          # Do NOT request platforms;android-37 here. The runner's repository
+          # currently advertises extension-labelled platform packages, and
+          # AGP is the authoritative resolver for compileSdk = 37.
+          # A failed optional sdkmanager install must never abort this step.
           for PKG in \
             "platform-tools" \
-            "platforms;android-37" \
             "build-tools;36.0.0" \
             "ndk;28.2.13676358" \
             "cmake;3.22.1"; do
-            echo "::group::sdkmanager --install $PKG"
-            "$SDKMANAGER" --install "$PKG" > /tmp/sdk_install.log 2>&1 < /dev/null
-            RC=$?
-            grep -vE '^\[[= ]*\]' /tmp/sdk_install.log | tail -n 25
-            echo "::endgroup::"
-            if [ "$RC" -ne 0 ]; then
-              echo "::warning::sdkmanager could not install $PKG (exit $RC); Gradle/AGP will attempt download if needed."
-              FAILED="$FAILED $PKG"
+            echo "::group::Best-effort install: $PKG"
+            if "$SDKMANAGER" --install "$PKG" > "$RUNNER_TEMP/sdk_install.log" 2>&1; then
+              echo "Installed: $PKG"
+            else
+              RC=$?
+              echo "::warning::Could not pre-install $PKG (exit $RC). Gradle/AGP will resolve it if required."
+              tail -n 30 "$RUNNER_TEMP/sdk_install.log" || true
             fi
+            echo "::endgroup::"
           done
 
-          echo "---- Installed packages ----"
-          "$SDKMANAGER" --list_installed 2>/dev/null | grep -E "platforms;|build-tools;|ndk;|cmake;|platform-tools" || true
-          [ -z "$FAILED" ] || echo "Pre-install skipped/failed for:$FAILED"
-          exit 0
+          echo "SDK prerequisite pre-install finished; continuing to Gradle validation."
 
       - name: Verify Gradle Wrapper
         working-directory: ${{ steps.locate_project.outputs.project_dir }}

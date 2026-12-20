@@ -162,10 +162,17 @@ jobs:
           set -euo pipefail
           mkdir -p app/src/main/cpp
           if [ ! -f app/src/main/cpp/lame/libmp3lame/lame.c ]; then
-            git clone --depth 1 https://github.com/lameproject/lame.git app/src/main/cpp/lame
+            LAME_COMMIT="1f5cc9487284d5950343aa5d4f70de433468070a"
+            git init app/src/main/cpp/lame
+            git -C app/src/main/cpp/lame remote add origin https://github.com/lameproject/lame.git
+            git -C app/src/main/cpp/lame fetch --depth 1 origin "$LAME_COMMIT"
+            git -C app/src/main/cpp/lame checkout --detach FETCH_HEAD
+            test "$(git -C app/src/main/cpp/lame rev-parse HEAD)" = "$LAME_COMMIT"
             # Patch known Android NDK headers in LAME 3.100 sources
-            sed -i 's/extern ieee754_float32_t fast_log2(ieee754_float32_t x);/extern float fast_log2(float x);/' app/src/main/cpp/lame/libmp3lame/util.h || true
-            sed -i 's/#include <lame.h>/#include "lame.h"/' app/src/main/cpp/lame/libmp3lame/set_get.h || true
+            grep -Fq 'extern ieee754_float32_t fast_log2(ieee754_float32_t x);' app/src/main/cpp/lame/libmp3lame/util.h
+            sed -i 's/extern ieee754_float32_t fast_log2(ieee754_float32_t x);/extern float fast_log2(float x);/' app/src/main/cpp/lame/libmp3lame/util.h
+            grep -Fq '#include <lame.h>' app/src/main/cpp/lame/libmp3lame/set_get.h
+            sed -i 's/#include <lame.h>/#include "lame.h"/' app/src/main/cpp/lame/libmp3lame/set_get.h
           fi
           test -f app/src/main/cpp/lame/libmp3lame/lame.c
           test -f app/src/main/cpp/lame/include/lame.h
@@ -184,6 +191,26 @@ jobs:
           GRADLE_VERSION_OUTPUT="$(./gradlew --version)"
           printf '%s\n' "$GRADLE_VERSION_OUTPUT"
           grep -Fq 'Gradle 9.9.4' <<< "$GRADLE_VERSION_OUTPUT"
+
+      - name: Test PC bridge access controls
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        shell: bash
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Set up Node.js for Firestore rules tests
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: ${{ steps.locate_project.outputs.project_dir }}/package-lock.json
+
+      - name: Install Node test dependencies
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        run: npm ci --no-fund
+
+      - name: Run Firestore emulator rules tests
+        working-directory: ${{ steps.locate_project.outputs.project_dir }}
+        run: npm test
 
       - name: Fetch optional bundled offline models (~313 MB)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.bundle_tiny_models == true }}
@@ -250,6 +277,8 @@ jobs:
           path: |
             ${{ steps.locate_project.outputs.project_dir }}/app/build/reports/tests/testDebugUnitTest/
             ${{ steps.locate_project.outputs.project_dir }}/app/build/reports/lint-results-debug.html
+            ${{ steps.locate_project.outputs.project_dir }}/app/build/reports/lint-results-debug.sarif
+            ${{ steps.locate_project.outputs.project_dir }}/app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt
           if-no-files-found: ignore
           retention-days: 7
 

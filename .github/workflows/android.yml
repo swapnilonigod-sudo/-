@@ -124,7 +124,7 @@ jobs:
           path: |
             ${{ steps.locate_project.outputs.project_dir }}/app/src/main/cpp/llama.cpp
             ${{ steps.locate_project.outputs.project_dir }}/app/src/main/cpp/whisper.cpp
-          key: forge-native-deps-llama-b13032-whisper-v1.7.4
+          key: forge-native-deps-llama-845648f-whisper-96ec4d9
 
       - name: Fetch pinned llama.cpp source (if missing)
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
@@ -133,9 +133,12 @@ jobs:
           set -euo pipefail
           mkdir -p app/src/main/cpp
           if [ ! -f app/src/main/cpp/llama.cpp/CMakeLists.txt ]; then
-            git clone --depth 1 --branch b13032 \
-              https://github.com/ggml-org/llama.cpp.git \
-              app/src/main/cpp/llama.cpp
+            LLAMA_COMMIT="845648f8a0a74c018feeb2209df046b16cb7522a"
+            git init app/src/main/cpp/llama.cpp
+            git -C app/src/main/cpp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+            git -C app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_COMMIT"
+            git -C app/src/main/cpp/llama.cpp checkout --detach FETCH_HEAD
+            test "$(git -C app/src/main/cpp/llama.cpp rev-parse HEAD)" = "$LLAMA_COMMIT"
           fi
           test -f app/src/main/cpp/llama.cpp/CMakeLists.txt
           test -f app/src/main/cpp/llama.cpp/include/llama.h
@@ -147,9 +150,12 @@ jobs:
           set -euo pipefail
           mkdir -p app/src/main/cpp
           if [ ! -f app/src/main/cpp/whisper.cpp/CMakeLists.txt ]; then
-            git clone --depth 1 --branch v1.7.4 \
-              https://github.com/ggml-org/whisper.cpp.git \
-              app/src/main/cpp/whisper.cpp
+            WHISPER_COMMIT="96ec4d9823e9d0211944172da35f9f29134af990"
+            git init app/src/main/cpp/whisper.cpp
+            git -C app/src/main/cpp/whisper.cpp remote add origin https://github.com/ggml-org/whisper.cpp.git
+            git -C app/src/main/cpp/whisper.cpp fetch --depth 1 origin "$WHISPER_COMMIT"
+            git -C app/src/main/cpp/whisper.cpp checkout --detach FETCH_HEAD
+            test "$(git -C app/src/main/cpp/whisper.cpp rev-parse HEAD)" = "$WHISPER_COMMIT"
           fi
           test -f app/src/main/cpp/whisper.cpp/CMakeLists.txt
           test -f app/src/main/cpp/whisper.cpp/include/whisper.h

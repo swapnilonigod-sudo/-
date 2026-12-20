@@ -16,11 +16,6 @@ on:
         required: false
         default: false
         type: boolean
-      build_release:
-        description: "Also build a Release APK."
-        required: false
-        default: false
-        type: boolean
       enable_lame_mp3:
         description: "Fetch & compile optional native libmp3lame 320 kbps MP3 encoder."
         required: false
@@ -36,7 +31,7 @@ concurrency:
 
 jobs:
   build-android-apk:
-    name: Lint · Unit Tests · Debug APK
+    name: Lint · Unit Tests · Debug + Release APK
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -53,16 +48,8 @@ jobs:
             echo "project_dir=." >> "$GITHUB_OUTPUT"
             echo "Using repository root as Android project directory."
           else
-            ZIP_FILE="Forge_AI_Studio_v3_UPGRADED.zip"
-            if [ ! -f "$ZIP_FILE" ]; then
-              mapfile -t ZIP_CANDIDATES < <(find . -maxdepth 2 -type f -name "*.zip" ! -path "./.git/*" | sort)
-              if [ "${#ZIP_CANDIDATES[@]}" -ne 1 ]; then
-                echo "::error::Place exactly one Android project ZIP at repository root, preferably named Forge_AI_Studio_v3_UPGRADED.zip. Found ${#ZIP_CANDIDATES[@]} ZIP files."
-                printf '%s\n' "${ZIP_CANDIDATES[@]}"
-                exit 1
-              fi
-              ZIP_FILE="${ZIP_CANDIDATES[0]}"
-            fi
+            ZIP_FILE="Forge_AI_Studio_v3_FINAL_REPAIRED_NO_WORKFLOW.zip"
+            test -f "$ZIP_FILE"
             mkdir -p extracted_project
             unzip -q "$ZIP_FILE" -d extracted_project
             SETTINGS=$(find extracted_project -maxdepth 5 \
@@ -88,50 +75,27 @@ jobs:
         with:
           packages: "platform-tools"
 
-      - name: Install Android SDK prerequisites (best effort)
+      - name: Install Android SDK prerequisites
         shell: bash
         run: |
-          set -uo pipefail
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          set -euo pipefail
           SDKMANAGER="$(command -v sdkmanager || true)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "::warning::sdkmanager not found; AGP will resolve required SDK packages."
-            exit 0
-          fi
-          echo "sdkmanager: $SDKMANAGER"
-          echo "SDK root: $SDK_ROOT"
-
-          # Feed a finite license response. Do not let an optional license
-          # pre-acceptance failure mask the actual Gradle/AGP diagnostics.
+          test -n "$SDKMANAGER"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          test -n "$SDK_ROOT"
           LICENSE_INPUT="$RUNNER_TEMP/android-sdk-licenses.txt"
           printf 'y\n%.0s' {1..100} > "$LICENSE_INPUT"
-          if "$SDKMANAGER" --licenses < "$LICENSE_INPUT" >/dev/null 2>&1; then
-            echo "Android SDK licenses accepted (or already accepted)."
-          else
-            echo "::warning::Some SDK licenses were not accepted by the pre-install step."
-          fi
-
-          # Do NOT request platforms;android-37 here. The runner's repository
-          # currently advertises extension-labelled platform packages, and
-          # AGP is the authoritative resolver for compileSdk = 37.
-          # A failed optional sdkmanager install must never abort this step.
-          for PKG in \
+          "$SDKMANAGER" --licenses < "$LICENSE_INPUT"
+          "$SDKMANAGER" --install \
             "platform-tools" \
+            "platforms;android-37.2" \
             "build-tools;36.0.0" \
             "ndk;28.2.13676358" \
-            "cmake;3.22.1"; do
-            echo "::group::Best-effort install: $PKG"
-            if "$SDKMANAGER" --install "$PKG" > "$RUNNER_TEMP/sdk_install.log" 2>&1; then
-              echo "Installed: $PKG"
-            else
-              RC=$?
-              echo "::warning::Could not pre-install $PKG (exit $RC). Gradle/AGP will resolve it if required."
-              tail -n 30 "$RUNNER_TEMP/sdk_install.log" || true
-            fi
-            echo "::endgroup::"
-          done
-
-          echo "SDK prerequisite pre-install finished; continuing to Gradle validation."
+            "cmake;3.22.1"
+          test -f "$SDK_ROOT/platforms/android-37.2/android.jar"
+          test -d "$SDK_ROOT/build-tools/36.0.0"
+          test -d "$SDK_ROOT/ndk/28.2.13676358"
+          test -d "$SDK_ROOT/cmake/3.22.1"
 
       - name: Verify Gradle Wrapper
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
@@ -145,6 +109,7 @@ jobs:
           grep -q 'VER="9.9.4"' gradlew
           grep -q 'agp = "9.5.3"' gradle/libs.versions.toml
           grep -q 'compileSdk = 37' app/build.gradle.kts
+          grep -q 'compileSdkMinor = 2' app/build.gradle.kts
           grep -q 'ndkVersion = "28.2.13676358"' app/build.gradle.kts
 
       - name: Set up Gradle cache
@@ -216,8 +181,6 @@ jobs:
           test -f app/google-services.json
           test -f app/src/main/cpp/CMakeLists.txt
           test -f app/src/main/AndroidManifest.xml
-          test -f debug.keystore
-          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
           GRADLE_VERSION_OUTPUT="$(./gradlew --version)"
           printf '%s\n' "$GRADLE_VERSION_OUTPUT"
           grep -Fq 'Gradle 9.9.4' <<< "$GRADLE_VERSION_OUTPUT"
@@ -290,10 +253,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # ── Optional Release APK (never blocks normal Debug APK builds) ──
+      # ── Release APK ──
 
-      - name: Assemble Release APK (optional)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
+      - name: Assemble Release APK
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
         shell: bash
         env:
@@ -307,7 +269,7 @@ jobs:
             echo "Release signing secrets detected — building signed Release APK."
             SIGN_LABEL="upload-signed"
           else
-            echo "::warning::Release signing secrets not configured; Gradle will fall back to debugConfig (testing APK only, NOT Play Store-ready)."
+            echo "::warning::Release signing secrets not configured; Gradle will use the default debug signing key (testing APK only, NOT Play Store-ready)."
             SIGN_LABEL="debug-signed-test-only"
           fi
           ./gradlew :app:assembleRelease --no-daemon --stacktrace
@@ -323,8 +285,7 @@ jobs:
             echo "- **Release SHA-256:** \`$REL_SHA\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Release APK artifact (optional)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_release == true }}
+      - name: Upload Release APK artifact
         uses: actions/upload-artifact@v7
         with:
           name: forge-ai-studio-release-apk

@@ -124,7 +124,7 @@ jobs:
           path: |
             ${{ steps.locate_project.outputs.project_dir }}/app/src/main/cpp/llama.cpp
             ${{ steps.locate_project.outputs.project_dir }}/app/src/main/cpp/whisper.cpp
-          key: forge-native-deps-llama-b13032-whisper-v1.7.4
+          key: forge-native-deps-llama-b13032-whisper-v1.9.6
 
       - name: Fetch pinned llama.cpp source (if missing)
         working-directory: ${{ steps.locate_project.outputs.project_dir }}
@@ -147,10 +147,11 @@ jobs:
           set -euo pipefail
           mkdir -p app/src/main/cpp
           if [ ! -f app/src/main/cpp/whisper.cpp/CMakeLists.txt ]; then
-            git clone --depth 1 --branch v1.7.4 \
+            git clone --depth 1 --branch v1.9.6 \
               https://github.com/ggml-org/whisper.cpp.git \
               app/src/main/cpp/whisper.cpp
           fi
+          test "$(git -C app/src/main/cpp/whisper.cpp rev-parse HEAD)" = "96ec4d9823e9d0211944172da35f9f29134af990"
           test -f app/src/main/cpp/whisper.cpp/CMakeLists.txt
           test -f app/src/main/cpp/whisper.cpp/include/whisper.h
 
